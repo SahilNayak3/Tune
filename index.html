@@ -107,6 +107,10 @@
   .pl-card span { color: var(--muted); font-size: 13px; }
   .syncbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border-radius: 10px; padding: 8px 8px 8px 14px; margin-bottom: 14px; color: var(--muted); font-size: 13px; }
   .syncbar .btn { padding: 7px 12px; }
+  .syncbar span { flex: 1 1 200px; overflow-wrap: anywhere; }
+  .err { color: #ffb347 !important; }
+  button:disabled { opacity: .6; cursor: progress; }
+  .toast { max-width: min(560px, 92vw); text-align: center; }
   code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
   details summary { margin-bottom: 4px; }
 
@@ -245,7 +249,7 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 const decode = s => { const t = document.createElement('textarea'); t.innerHTML = s || ''; return t.value; };
 const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const thumb = id => `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
-let toastT; const toast = msg => { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1800); };
+let toastT; const toast = (msg, ms = 1800) => { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms); };
 const isLiked = id => state.liked.some(t => t.id === id);
 
 function parseLink(text) {
@@ -305,9 +309,19 @@ function getToken() {
   if (!state.account.clientId) return Promise.reject(new Error('Add your Google OAuth client ID in Settings first.'));
   if (!tokenClient) return Promise.reject(new Error('Google sign-in is still loading. Try again in a moment.'));
   return new Promise((res, rej) => {
-    tokenWaiters.push({ res, rej });
-    if (tokenWaiters.length === 1) tokenClient.requestAccessToken({ prompt: state.account.connected ? '' : 'consent' });
+    const w = { res, rej }; tokenWaiters.push(w);
+    // a new tap always opens the sign-in window, even if an earlier window was closed without an answer
+    if (tokenWaiters.length === 1 || Date.now() - lastTokenReq > 10000) { lastTokenReq = Date.now(); tokenClient.requestAccessToken({ prompt: state.account.connected ? '' : 'consent' }); }
+    // never wait forever on Google
+    setTimeout(() => { if (tokenWaiters.includes(w)) { tokenWaiters = tokenWaiters.filter(x => x !== w); rej(new Error('No answer from Google sign-in. Tap Sync to try again.')); } }, 120000);
   });
+}
+let lastTokenReq = 0;
+// run fn over items, n at a time
+async function mapLimit(items, n, fn) {
+  const out = new Array(items.length); let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) { const k = next++; out[k] = await fn(items[k], k); } }));
+  return out;
 }
 async function pageAll(path, params, cap = 1000) {
   let out = [], pageToken = '';
@@ -318,30 +332,53 @@ async function pageAll(path, params, cap = 1000) {
   return out;
 }
 
-let syncing = false;
+let syncing = false, syncMsg = '';
+// show sync progress everywhere a sync button or status is on screen
+function setSyncMsg(msg) {
+  syncMsg = msg;
+  document.querySelectorAll('[data-sync-btn]').forEach(b => { b.disabled = syncing; b.textContent = syncing ? '⟳ Syncing…' : b.dataset.syncBtn; });
+  document.querySelectorAll('[data-sync-status]').forEach(s => { s.textContent = syncStatusText(); s.classList.toggle('err', !syncing && !!state.account.lastError); });
+}
+const syncStatusText = () => syncing ? (syncMsg || 'Syncing…')
+  : state.account.lastError ? '⚠ ' + state.account.lastError
+  : `YouTube Music · synced ${state.account.lastSync ? ago(state.account.lastSync) : 'never'}`;
+
 async function syncNow({ quiet = false } = {}) {
-  if (syncing) return; syncing = true;
+  if (syncing) return toast('Already syncing — ' + (syncMsg || 'please wait'));
+  syncing = true;
   const tokenP = getToken();            // synchronous call keeps the tap's permission for the sign-in window
+  setSyncMsg('Waiting for Google sign-in…');
   try {
     await tokenP;
     if (!quiet) toast('Syncing with YouTube Music…');
+    setSyncMsg('Connecting to your account…');
     if (!state.account.connected || !state.account.name) {
       const ch = await api('channels', { part: 'snippet', mine: true }, { auth: true });
       state.account.name = ch.items?.[0] ? decode(ch.items[0].snippet.title) : 'your Google account';
     }
-    state.account.connected = true;
+    state.account.connected = true; renderNav();
 
     // playlists you own (YouTube Music playlists are YouTube playlists)
+    setSyncMsg('Finding your playlists…');
     const lists = await pageAll('playlists', { part: 'snippet,contentDetails', mine: true }, 500);
-    const synced = [];
-    for (const pl of lists) {
-      const items = await pageAll('playlistItems', { part: 'snippet', playlistId: pl.id }, 5000);
-      const tracks = items.filter(i => i.snippet.resourceId?.videoId && !/^(Private|Deleted) video$/.test(i.snippet.title))
-        .map(i => ({ ...toTrack(i.snippet.resourceId.videoId, i.snippet), itemId: i.id }));
+    let done = 0; const failed = [];
+    setSyncMsg(`Syncing playlists 0/${lists.length}…`);
+    const results = await mapLimit(lists, 4, async pl => {
       const old = state.playlists.find(p => p.ytId === pl.id);
-      synced.push({ id: old?.id || 'yt' + pl.id, ytId: pl.id, name: decode(pl.snippet.title), tracks });
-    }
+      try {
+        const items = await pageAll('playlistItems', { part: 'snippet', playlistId: pl.id }, 5000);
+        const tracks = items.filter(i => i.snippet.resourceId?.videoId && !/^(Private|Deleted) video$/.test(i.snippet.title))
+          .map(i => ({ ...toTrack(i.snippet.resourceId.videoId, i.snippet), itemId: i.id }));
+        return { id: old?.id || 'yt' + pl.id, ytId: pl.id, name: decode(pl.snippet.title), tracks };
+      } catch (e) {
+        failed.push(`${decode(pl.snippet.title)} (${e.message})`);
+        return old || null;              // one bad playlist doesn't stop the rest; keep the last good copy
+      } finally { setSyncMsg(`Syncing playlists ${++done}/${lists.length}…`); }
+    });
+    const synced = results.filter(Boolean);
     state.playlists = [...synced, ...state.playlists.filter(p => !p.ytId)];
+    save(); renderNav();
+    setSyncMsg('Syncing liked songs…');
 
     // liked songs: YouTube Music likes show up as liked videos; keep the music ones
     const likedVids = await pageAll('videos', { part: 'snippet', myRating: 'like' }, 2000);
@@ -352,10 +389,15 @@ async function syncNow({ quiet = false } = {}) {
     state.liked = [...ytLiked, ...localOnly];
     state.likedSyncedIds = [...ytIds];
 
-    state.account.lastSync = Date.now(); save(); renderNav(); render(); renderQueue(); renderNow();
-    toast(`Synced ${synced.length} playlists and ${ytLiked.length} liked songs`);
-  } catch (e) { toast(e.message); }
-  finally { syncing = false; }
+    state.account.lastSync = Date.now();
+    state.account.lastError = failed.length ? `Synced, but couldn't read ${failed.length} playlist${failed.length > 1 ? 's' : ''}: ${failed.join('; ')}` : '';
+    toast(`Synced ${synced.length} playlists and ${ytLiked.length} liked songs`, 4000);
+  } catch (e) {
+    state.account.lastError = 'Sync failed: ' + e.message;
+    toast(state.account.lastError, 6000);
+  } finally {
+    syncing = false; save(); renderNav(); render(); renderQueue(); renderNow(); setSyncMsg('');
+  }
 }
 // push a change back to YouTube Music; the local change stays even if this fails
 function pushToYT(fn, okMsg) {
@@ -364,7 +406,7 @@ function pushToYT(fn, okMsg) {
 }
 function disconnect() {
   if (state.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(state.token.v, () => {});
-  state.token = null; state.account = { ...state.account, connected: false, name: '', lastSync: 0 };
+  state.token = null; state.account = { ...state.account, connected: false, name: '', lastSync: 0, lastError: '' };
   // synced playlists stay as ordinary Tune playlists
   state.playlists.forEach(p => { delete p.ytId; p.tracks.forEach(t => delete t.itemId); });
   state.likedSyncedIds = []; save(); renderNav(); render(); toast('Disconnected from YouTube Music');
@@ -372,9 +414,15 @@ function disconnect() {
 const ago = ts => { const m = Math.round((Date.now() - ts) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; };
 function syncBar() {
   if (!state.account.connected) return '';
-  return el('div', { className: 'syncbar' },
-    el('span', { textContent: `YouTube Music · synced ${state.account.lastSync ? ago(state.account.lastSync) : 'never'}` }),
-    el('button', { className: 'btn ghost', textContent: '⟳ Sync now', onclick: () => syncNow() }));
+  return el('div', { className: 'syncbar' }, syncStatusEl(), syncBtn('⟳ Sync now', 'btn ghost'));
+}
+function syncStatusEl() {
+  const s = el('span', { textContent: syncStatusText(), className: !syncing && state.account.lastError ? 'err' : '' });
+  s.dataset.syncStatus = ''; return s;
+}
+function syncBtn(label, className, style = '') {
+  const b = el('button', { className, style, textContent: syncing ? '⟳ Syncing…' : label, disabled: syncing, onclick: () => syncNow() });
+  b.dataset.syncBtn = label; return b;
 }
 const toTrack = (id, sn) => ({ id, title: decode(sn.title), artist: decode((sn.videoOwnerChannelTitle || sn.channelTitle || '').replace(/ - Topic$/, '')), thumb: sn.thumbnails?.medium?.url || thumb(id) });
 
@@ -613,14 +661,15 @@ function render() {
     m.append(el('h2', { textContent: 'YouTube Music account', style: 'font-size:18px;margin-top:8px' }));
     if (acc.connected) {
       m.append(el('div', { className: 'notice' }, el('b', { textContent: 'Connected: ' + acc.name }),
-        el('div', { textContent: acc.lastSync ? 'Last synced ' + ago(acc.lastSync) : 'Not synced yet' })));
+        el('div', {}, syncStatusEl())));
       m.append(el('div', { className: 'bar', style: 'flex-wrap:wrap' },
-        el('button', { className: 'btn', textContent: '⟳ Sync now', onclick: () => syncNow() }),
+        syncBtn('⟳ Sync now', 'btn'),
         el('button', { className: 'btn ghost', textContent: 'Disconnect', onclick: () => { if (confirm('Disconnect your YouTube Music account? Your synced playlists stay in Tune as ordinary playlists.')) disconnect(); } })));
       const tw = el('input', { type: 'checkbox', checked: acc.twoWay, onchange: () => { acc.twoWay = tw.checked; save(); } });
       m.append(el('label', { className: 'check' }, tw, 'Send my changes back to YouTube Music'));
       m.append(el('div', { className: 'hint', textContent: 'Liking or unliking a song, and adding or removing songs in a synced playlist, also changes it in YouTube Music. Playlists you make in Tune stay in Tune.' }));
     } else {
+      if (acc.lastError || syncing) m.append(el('div', { className: 'notice' }, syncStatusEl()));
       const cid = el('input', { value: acc.clientId, placeholder: 'OAuth client ID (…apps.googleusercontent.com)', style: 'flex:1' });
       m.append(el('div', { className: 'bar', style: 'flex-wrap:wrap' }, cid,
         el('button', { className: 'btn', textContent: 'Sign in with Google', onclick: () => {
@@ -675,7 +724,10 @@ function render() {
 }
 function renderNav() {
   const n = $('#playlistNav'); n.innerHTML = '';
-  if (state.account.connected) n.append(el('button', { className: 'item', textContent: '⟳ Sync YouTube Music', style: 'display:block;width:100%;color:var(--accent2)', onclick: () => syncNow() }));
+  if (state.account.connected) {
+    n.append(syncBtn('⟳ Sync YouTube Music', 'item', 'display:block;width:100%;color:var(--accent2)'));
+    const s = syncStatusEl(); s.style.cssText = 'display:block;padding:0 10px 8px;font-size:12px;color:var(--muted);overflow-wrap:anywhere'; n.append(s);
+  }
   if (!state.playlists.length) n.append(el('div', { className: 'hint', style: 'padding:0 10px', textContent: 'Use ☰ on a song, or import one in Settings.' }));
   state.playlists.forEach(p => n.append(el('button', { className: 'item' + (state.view === 'pl:' + p.id ? ' active' : ''), textContent: p.name, style: 'display:block;width:100%', onclick: () => setView('pl:' + p.id) })));
 }
