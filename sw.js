@@ -1,6 +1,6 @@
 // Caches the app's own files so Tune opens instantly (and opens at all on a weak signal).
 // Music itself always streams from YouTube.
-const CACHE = 'tune-v1';
+const CACHE = 'tune-v2';
 const FILES = ['./', 'index.html', 'manifest.json', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

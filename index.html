@@ -105,6 +105,10 @@
   .check input { width: 20px; height: 20px; accent-color: var(--accent); }
   .pl-card { display: flex; justify-content: space-between; align-items: center; padding: 14px 12px; border-radius: 10px; background: var(--panel); margin-bottom: 6px; width: 100%; text-align: left; }
   .pl-card span { color: var(--muted); font-size: 13px; }
+  .syncbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--panel); border-radius: 10px; padding: 8px 8px 8px 14px; margin-bottom: 14px; color: var(--muted); font-size: 13px; }
+  .syncbar .btn { padding: 7px 12px; }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+  details summary { margin-bottom: 4px; }
 
   @media (min-width: 761px) { .m-only { display: none !important; } }
   @media (min-width: 761px) and (max-width: 1100px) { .app { grid-template-columns: 180px 1fr 290px; } }
@@ -225,11 +229,15 @@ const state = {
   repeat: store.get('repeat', 'off'),     // off | all | one
   volume: store.get('volume', 80),
   wake: store.get('wake', false),         // keep screen on while playing
+  // YouTube Music account sync
+  account: store.get('account', { clientId: '', connected: false, name: '', lastSync: 0, twoWay: true }),
+  token: store.get('token', null),        // {v, exp} short-lived Google access token
+  likedSyncedIds: store.get('likedSyncedIds', []), // liked ids that came from YouTube at last sync
   results: [],
   view: 'search',
   query: ''
 };
-const save = () => ['liked','history','playlists','queue','index','shuffle','repeat','volume','apiKey','wake'].forEach(k => store.set(k, state[k]));
+const save = () => ['liked','history','playlists','queue','index','shuffle','repeat','volume','apiKey','wake','account','token','likedSyncedIds'].forEach(k => store.set(k, state[k]));
 
 // ---------- helpers ----------
 const $ = s => document.querySelector(s);
@@ -255,14 +263,118 @@ function parseLink(text) {
 }
 
 // ---------- YouTube Data API ----------
-async function api(path, params) {
-  if (!state.apiKey) throw new Error('NO_KEY');
+// auth: true → must use the signed-in account (asks Google for a token if needed).
+// Otherwise a valid token is used when there is one, else the API key.
+async function api(path, params = {}, { method = 'GET', body, auth = false } = {}) {
   const url = new URL('https://www.googleapis.com/youtube/v3/' + path);
-  Object.entries({ ...params, key: state.apiKey }).forEach(([k, v]) => url.searchParams.set(k, v));
-  const r = await fetch(url);
-  const j = await r.json();
+  const headers = {};
+  if (auth) headers.Authorization = 'Bearer ' + await getToken();   // getToken runs synchronously first, inside the tap
+  else if (tokenValid()) headers.Authorization = 'Bearer ' + state.token.v;
+  else if (state.apiKey) params = { ...params, key: state.apiKey };
+  else throw new Error('NO_KEY');
+  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+  if (body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(url, { method, headers, body: body && JSON.stringify(body) });
+  if (r.status === 401) { state.token = null; save(); throw new Error('Google sign-in expired. Tap Sync to sign in again.'); }
+  const j = r.status === 204 ? {} : await r.json();
   if (!r.ok) throw new Error(j.error?.message || 'YouTube API error');
   return j;
+}
+
+// ---------- Google sign-in (YouTube Music account) ----------
+const SCOPE = 'https://www.googleapis.com/auth/youtube';
+let tokenClient = null, tokenWaiters = [];
+const tokenValid = () => state.token && Date.now() < state.token.exp - 60000;
+const gis = document.createElement('script'); gis.src = 'https://accounts.google.com/gsi/client'; gis.async = true; gis.onload = initGis; document.head.append(gis);
+function initGis() {
+  if (!window.google?.accounts?.oauth2 || !state.account.clientId) { tokenClient = null; return; }
+  const settle = (err, tok) => { const w = tokenWaiters; tokenWaiters = []; w.forEach(x => err ? x.rej(err) : x.res(tok)); };
+  tokenClient = google.accounts.oauth2.initTokenClient({
+    client_id: state.account.clientId, scope: SCOPE,
+    callback: resp => {
+      if (resp.error) return settle(new Error('Google sign-in failed: ' + resp.error));
+      if (!google.accounts.oauth2.hasGrantedAllScopes(resp, SCOPE)) return settle(new Error('Tune needs the YouTube permission to sync. Tick the box when Google asks.'));
+      state.token = { v: resp.access_token, exp: Date.now() + resp.expires_in * 1000 }; save(); settle(null, resp.access_token);
+    },
+    error_callback: e => settle(new Error(e.type === 'popup_failed_to_open' ? 'Your browser blocked the Google sign-in window. Allow pop-ups for this site and tap again.' : 'Google sign-in was closed.'))
+  });
+}
+// Must be called directly from a tap/click (no await before it) so the browser allows Google's sign-in window.
+function getToken() {
+  if (tokenValid()) return Promise.resolve(state.token.v);
+  if (!state.account.clientId) return Promise.reject(new Error('Add your Google OAuth client ID in Settings first.'));
+  if (!tokenClient) return Promise.reject(new Error('Google sign-in is still loading. Try again in a moment.'));
+  return new Promise((res, rej) => {
+    tokenWaiters.push({ res, rej });
+    if (tokenWaiters.length === 1) tokenClient.requestAccessToken({ prompt: state.account.connected ? '' : 'consent' });
+  });
+}
+async function pageAll(path, params, cap = 1000) {
+  let out = [], pageToken = '';
+  do {
+    const j = await api(path, { ...params, maxResults: 50, ...(pageToken && { pageToken }) }, { auth: true });
+    out.push(...j.items); pageToken = j.nextPageToken;
+  } while (pageToken && out.length < cap);
+  return out;
+}
+
+let syncing = false;
+async function syncNow({ quiet = false } = {}) {
+  if (syncing) return; syncing = true;
+  const tokenP = getToken();            // synchronous call keeps the tap's permission for the sign-in window
+  try {
+    await tokenP;
+    if (!quiet) toast('Syncing with YouTube Music…');
+    if (!state.account.connected || !state.account.name) {
+      const ch = await api('channels', { part: 'snippet', mine: true }, { auth: true });
+      state.account.name = ch.items?.[0] ? decode(ch.items[0].snippet.title) : 'your Google account';
+    }
+    state.account.connected = true;
+
+    // playlists you own (YouTube Music playlists are YouTube playlists)
+    const lists = await pageAll('playlists', { part: 'snippet,contentDetails', mine: true }, 500);
+    const synced = [];
+    for (const pl of lists) {
+      const items = await pageAll('playlistItems', { part: 'snippet', playlistId: pl.id }, 5000);
+      const tracks = items.filter(i => i.snippet.resourceId?.videoId && !/^(Private|Deleted) video$/.test(i.snippet.title))
+        .map(i => ({ ...toTrack(i.snippet.resourceId.videoId, i.snippet), itemId: i.id }));
+      const old = state.playlists.find(p => p.ytId === pl.id);
+      synced.push({ id: old?.id || 'yt' + pl.id, ytId: pl.id, name: decode(pl.snippet.title), tracks });
+    }
+    state.playlists = [...synced, ...state.playlists.filter(p => !p.ytId)];
+
+    // liked songs: YouTube Music likes show up as liked videos; keep the music ones
+    const likedVids = await pageAll('videos', { part: 'snippet', myRating: 'like' }, 2000);
+    const ytLiked = likedVids.filter(v => v.snippet.categoryId === '10').map(v => toTrack(v.id, v.snippet));
+    const ytIds = new Set(ytLiked.map(t => t.id)), wasSynced = new Set(state.likedSyncedIds);
+    // keep likes made only in Tune; drop ones that were unliked in YouTube Music since the last sync
+    const localOnly = state.liked.filter(t => !ytIds.has(t.id) && !wasSynced.has(t.id));
+    state.liked = [...ytLiked, ...localOnly];
+    state.likedSyncedIds = [...ytIds];
+
+    state.account.lastSync = Date.now(); save(); renderNav(); render(); renderQueue(); renderNow();
+    toast(`Synced ${synced.length} playlists and ${ytLiked.length} liked songs`);
+  } catch (e) { toast(e.message); }
+  finally { syncing = false; }
+}
+// push a change back to YouTube Music; the local change stays even if this fails
+function pushToYT(fn, okMsg) {
+  if (!state.account.connected || !state.account.twoWay) return;
+  fn().then(() => okMsg && toast(okMsg)).catch(e => toast('Not saved to YouTube Music: ' + e.message));
+}
+function disconnect() {
+  if (state.token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(state.token.v, () => {});
+  state.token = null; state.account = { ...state.account, connected: false, name: '', lastSync: 0 };
+  // synced playlists stay as ordinary Tune playlists
+  state.playlists.forEach(p => { delete p.ytId; p.tracks.forEach(t => delete t.itemId); });
+  state.likedSyncedIds = []; save(); renderNav(); render(); toast('Disconnected from YouTube Music');
+}
+const ago = ts => { const m = Math.round((Date.now() - ts) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; };
+function syncBar() {
+  if (!state.account.connected) return '';
+  return el('div', { className: 'syncbar' },
+    el('span', { textContent: `YouTube Music · synced ${state.account.lastSync ? ago(state.account.lastSync) : 'never'}` }),
+    el('button', { className: 'btn ghost', textContent: '⟳ Sync now', onclick: () => syncNow() }));
 }
 const toTrack = (id, sn) => ({ id, title: decode(sn.title), artist: decode((sn.videoOwnerChannelTitle || sn.channelTitle || '').replace(/ - Topic$/, '')), thumb: sn.thumbnails?.medium?.url || thumb(id) });
 
@@ -289,7 +401,7 @@ async function playlistTracks(listId) {
     const j = await api('playlistItems', { part: 'snippet', playlistId: listId, maxResults: 50, ...(pageToken && { pageToken }) });
     j.items.forEach(i => { const id = i.snippet.resourceId?.videoId; if (id && i.snippet.title !== 'Private video' && i.snippet.title !== 'Deleted video') tracks.push(toTrack(id, i.snippet)); });
     pageToken = j.nextPageToken;
-  } while (pageToken && tracks.length < 500);
+  } while (pageToken && tracks.length < 5000);
   return { name, tracks };
 }
 
@@ -395,17 +507,32 @@ if ('mediaSession' in navigator) {
 
 // ---------- library ----------
 function toggleLike(t) {
-  state.liked = isLiked(t.id) ? state.liked.filter(x => x.id !== t.id) : [t, ...state.liked];
-  save(); toast(isLiked(t.id) ? 'Added to Liked songs' : 'Removed from Liked songs'); render(); renderQueue(); renderNow();
+  const liking = !isLiked(t.id);
+  state.liked = liking ? [t, ...state.liked] : state.liked.filter(x => x.id !== t.id);
+  save(); toast(liking ? 'Added to Liked songs' : 'Removed from Liked songs'); render(); renderQueue(); renderNow();
+  pushToYT(async () => {
+    await api('videos/rate', { id: t.id, rating: liking ? 'like' : 'none' }, { method: 'POST', auth: true });
+    state.likedSyncedIds = liking ? [...new Set([...state.likedSyncedIds, t.id])] : state.likedSyncedIds.filter(id => id !== t.id); save();
+  });
 }
 function addToPlaylist(t) {
-  const names = state.playlists.map((p, i) => `${i + 1}. ${p.name}`).join('\n');
+  const names = state.playlists.map((p, i) => `${i + 1}. ${p.name}${p.ytId ? '  (YouTube Music)' : ''}`).join('\n');
   const ans = prompt(`Add to which playlist? Enter a number, or a new name to create one.\n\n${names}`);
   if (!ans) return;
   let p = state.playlists[+ans - 1];
   if (!p) { p = { id: 'pl' + Date.now(), name: ans.trim(), tracks: [] }; state.playlists.push(p); }
-  if (!p.tracks.some(x => x.id === t.id)) p.tracks.push(t);
+  if (p.tracks.some(x => x.id === t.id)) return toast('Already in ' + p.name);
+  const copy = { ...t }; delete copy.itemId; p.tracks.push(copy);
   save(); renderNav(); toast('Added to ' + p.name);
+  if (p.ytId) pushToYT(async () => {
+    const r = await api('playlistItems', { part: 'snippet' }, { method: 'POST', auth: true,
+      body: { snippet: { playlistId: p.ytId, resourceId: { kind: 'youtube#video', videoId: t.id } } } });
+    copy.itemId = r.id; save();
+  }, 'Saved to YouTube Music');
+}
+function removeFromPlaylist(p, i) {
+  const [t] = p.tracks.splice(i, 1); save(); render();
+  if (p.ytId && t.itemId) pushToYT(() => api('playlistItems', { id: t.itemId }, { method: 'DELETE', auth: true }), 'Removed in YouTube Music too');
 }
 
 function openSheet(t) {
@@ -456,29 +583,62 @@ function render() {
     const go = el('button', { className: 'btn', textContent: 'Search' });
     const form = el('form', { className: 'bar', onsubmit: e => { e.preventDefault(); doSearch(input.value); } }, input, go);
     m.append(form);
-    if (!state.apiKey) m.append(el('div', { className: 'notice', innerHTML: '<b>Pasting links works right away.</b> To search by name and import playlists, add a free YouTube Data API key in <a href="#" id="toSettings" style="color:var(--accent2)">Settings</a>.' }));
+    if (!state.apiKey && !state.account.connected) m.append(el('div', { className: 'notice', innerHTML: '<b>Pasting links works right away.</b> To search by name and import playlists, add a free YouTube Data API key in <a href="#" id="toSettings" style="color:var(--accent2)">Settings</a>.' }));
     m.append(listOf(state.results, state.query ? 'No results.' : 'Try searching for an artist or song.'));
     const ts = $('#toSettings'); if (ts) ts.onclick = e => { e.preventDefault(); setView('settings'); };
     if (!matchMedia('(pointer: coarse)').matches) setTimeout(() => input.focus());
   } else if (v === 'liked') {
     m.append(el('h2', { textContent: `Liked songs (${state.liked.length})` }));
+    m.append(syncBar());
     if (state.liked.length) m.append(el('div', { className: 'bar' }, el('button', { className: 'btn', textContent: '▶ Play all', onclick: () => playList(state.liked) })));
     m.append(listOf(state.liked, 'Tap ♡ on any song to save it here.'));
   } else if (v === 'now') {
     m.append(el('h2', { textContent: 'Now playing' }), el('div', { className: 'hint', textContent: 'The player and queue are in the right-hand panel.' }));
   } else if (v === 'playlists') {
     m.append(el('h2', { textContent: 'Playlists' }));
+    m.append(syncBar());
+    if (!state.account.connected) m.append(el('button', { className: 'btn ghost', textContent: 'Connect YouTube Music', style: 'margin-bottom:12px', onclick: () => setView('settings') }));
     m.append(el('div', { className: 'bar' },
       el('button', { className: 'btn', textContent: '＋ New playlist', onclick: () => { const n = prompt('Playlist name'); if (n?.trim()) { const p = { id: 'pl' + Date.now(), name: n.trim(), tracks: [] }; state.playlists.push(p); save(); renderNav(); render(); } } }),
       el('button', { className: 'btn ghost', textContent: 'Import from YouTube', onclick: () => setView('settings') })));
     if (!state.playlists.length) m.append(el('div', { className: 'empty', textContent: 'No playlists yet. Tap ⋯ on any song to add it to one.' }));
     state.playlists.forEach(p => m.append(el('button', { className: 'pl-card', onclick: () => setView('pl:' + p.id) },
-      el('b', { textContent: p.name }), el('span', { textContent: p.tracks.length + ' songs' }))));
+      el('b', { textContent: p.name }), el('span', { textContent: (p.ytId ? 'YouTube Music · ' : '') + p.tracks.length + ' songs' }))));
   } else if (v === 'history') {
     m.append(el('h2', { textContent: 'Recently played' }));
     m.append(listOf(state.history, 'Nothing yet.'));
   } else if (v === 'settings') {
     m.append(el('h2', { textContent: 'Settings' }));
+    const acc = state.account;
+    m.append(el('h2', { textContent: 'YouTube Music account', style: 'font-size:18px;margin-top:8px' }));
+    if (acc.connected) {
+      m.append(el('div', { className: 'notice' }, el('b', { textContent: 'Connected: ' + acc.name }),
+        el('div', { textContent: acc.lastSync ? 'Last synced ' + ago(acc.lastSync) : 'Not synced yet' })));
+      m.append(el('div', { className: 'bar', style: 'flex-wrap:wrap' },
+        el('button', { className: 'btn', textContent: '⟳ Sync now', onclick: () => syncNow() }),
+        el('button', { className: 'btn ghost', textContent: 'Disconnect', onclick: () => { if (confirm('Disconnect your YouTube Music account? Your synced playlists stay in Tune as ordinary playlists.')) disconnect(); } })));
+      const tw = el('input', { type: 'checkbox', checked: acc.twoWay, onchange: () => { acc.twoWay = tw.checked; save(); } });
+      m.append(el('label', { className: 'check' }, tw, 'Send my changes back to YouTube Music'));
+      m.append(el('div', { className: 'hint', textContent: 'Liking or unliking a song, and adding or removing songs in a synced playlist, also changes it in YouTube Music. Playlists you make in Tune stay in Tune.' }));
+    } else {
+      const cid = el('input', { value: acc.clientId, placeholder: 'OAuth client ID (…apps.googleusercontent.com)', style: 'flex:1' });
+      m.append(el('div', { className: 'bar', style: 'flex-wrap:wrap' }, cid,
+        el('button', { className: 'btn', textContent: 'Sign in with Google', onclick: () => {
+          const id = cid.value.trim();
+          if (!/\.apps\.googleusercontent\.com$/.test(id)) return toast('That doesn\'t look like an OAuth client ID');
+          if (id !== acc.clientId) { acc.clientId = id; save(); initGis(); }
+          syncNow();
+        } })));
+      m.append(el('details', { className: 'hint', innerHTML: `<summary style="cursor:pointer;color:var(--text)">How to get a client ID (one-time, about 5 minutes)</summary>
+        <ol style="padding-left:20px;line-height:1.7">
+          <li>Open <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener">Google Auth Platform</a> in the same project as your API key and click <b>Get started</b>. App name: Tune. Audience: <b>External</b>. Add your email where asked and finish.</li>
+          <li>Go to <b>Audience → Test users → Add users</b> and add the Google account you use for YouTube Music.</li>
+          <li>Go to <b>Clients → Create client</b>. Type: <b>Web application</b>. Under <b>Authorized JavaScript origins</b> add <code>${location.origin.replace(/[<>&"]/g, '')}</code> (and your github.io address if this is the PC copy). Click <b>Create</b>.</li>
+          <li>Copy the <b>Client ID</b>, paste it above and tap <b>Sign in with Google</b>.</li>
+          <li>Google will say it hasn't verified the app, because it's your own private app. Tap <b>Continue</b>, then allow access to your YouTube account.</li>
+        </ol>` }));
+    }
+    m.append(el('h2', { textContent: 'Search', style: 'font-size:18px;margin-top:28px' }));
     const key = el('input', { type: 'password', value: state.apiKey, placeholder: 'YouTube Data API v3 key', style: 'flex:1' });
     m.append(el('div', { className: 'bar' }, key,
       el('button', { className: 'btn', textContent: 'Save key', onclick: () => { state.apiKey = key.value.trim(); save(); toast(state.apiKey ? 'API key saved' : 'API key removed'); } })));
@@ -500,15 +660,22 @@ function render() {
     const p = state.playlists.find(p => p.id === v.slice(3));
     if (!p) return setView('search');
     m.append(el('h2', { textContent: `${p.name} (${p.tracks.length})` }));
-    m.append(el('div', { className: 'bar' },
+    if (p.ytId) {
+      // synced playlists are renamed/deleted in YouTube Music itself; the next sync picks it up
+      m.append(syncBar());
+      m.append(el('div', { className: 'bar' },
+        el('button', { className: 'btn', textContent: '▶ Play', onclick: () => playList(p.tracks) }),
+        el('a', { className: 'btn ghost', textContent: 'Open in YouTube Music', href: 'https://music.youtube.com/playlist?list=' + encodeURIComponent(p.ytId), target: '_blank', rel: 'noopener', style: 'text-decoration:none' })));
+    } else m.append(el('div', { className: 'bar' },
       el('button', { className: 'btn', textContent: '▶ Play', onclick: () => playList(p.tracks) }),
       el('button', { className: 'btn ghost', textContent: 'Rename', onclick: () => { const n = prompt('New name', p.name); if (n) { p.name = n.trim(); save(); renderNav(); render(); } } }),
       el('button', { className: 'btn ghost', textContent: 'Delete playlist', onclick: () => { if (confirm(`Delete "${p.name}"?`)) { state.playlists = state.playlists.filter(x => x !== p); save(); renderNav(); setView('search'); } } })));
-    m.append(listOf(p.tracks, 'Empty playlist.', { extra: (t, i) => [el('button', { textContent: '✕', title: 'Remove from playlist', onclick: () => { p.tracks.splice(i, 1); save(); render(); } })] }));
+    m.append(listOf(p.tracks, 'Empty playlist.', { extra: (t, i) => [el('button', { textContent: '✕', title: 'Remove from playlist', onclick: () => removeFromPlaylist(p, i) })] }));
   }
 }
 function renderNav() {
   const n = $('#playlistNav'); n.innerHTML = '';
+  if (state.account.connected) n.append(el('button', { className: 'item', textContent: '⟳ Sync YouTube Music', style: 'display:block;width:100%;color:var(--accent2)', onclick: () => syncNow() }));
   if (!state.playlists.length) n.append(el('div', { className: 'hint', style: 'padding:0 10px', textContent: 'Use ☰ on a song, or import one in Settings.' }));
   state.playlists.forEach(p => n.append(el('button', { className: 'item' + (state.view === 'pl:' + p.id ? ' active' : ''), textContent: p.name, style: 'display:block;width:100%', onclick: () => setView('pl:' + p.id) })));
 }
@@ -577,6 +744,8 @@ function importLib() {
 }
 
 renderNav(); render(); renderQueue(); renderNow(); renderControls();
+// sync quietly on open while the last Google sign-in is still fresh (no sign-in window without a tap)
+if (state.account.connected && tokenValid()) syncNow({ quiet: true });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>
